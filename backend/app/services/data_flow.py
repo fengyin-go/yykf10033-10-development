@@ -64,32 +64,52 @@ def flow_01_apply_to_risk_assess(application_id: int) -> dict[str, Any] | None:
 # Flow-02: 风险评估复核通过后自动创建审批流程
 # ---------------------------------------------------------------------------
 def flow_02_risk_to_approval(risk_id: int) -> dict[str, Any] | None:
-    """风险评估(risk_assess)「已复核」后自动创建审批流程(approval)草稿。
+    """风险评估(risk_assess)「已复核」后自动创建审批流程(approval)待办。
 
-    触发条件：risk_assess 状态变更为"已复核"。
+    触发条件：risk_assess 状态变更为"已复核"（含补评后的重新上报）。
     执行步骤：
-      1. 读取风险评估记录，获取关联申请信息。
-      2. 在 approval 表创建一条"草稿"状态审批记录，关联风险评估。
+      1. 读取风险评估记录，获取关联申请、风评版本。
+      2. 按当前代审授权判断该案件风控复核节点仍由谁办理。
+      3. 同一案件节点旧的未完成待办标记为"已替代"，再创建带风评版本的新待办。
     返回：创建的审批记录，若风险评估不存在则返回 None。
     """
     risk = _get_store().find("risk_assess", risk_id)
     if risk is None:
         return None
+    from app.services.delegation import approver_for_case_node, case_key, risk_version
+
     linked_app = risk.get("关联申请", "")
-    score = risk.get("信用评分", "N/A")
+    case = case_key(risk)
+    node = "风控复核节点"
+    version = risk_version(risk) or 1
+    approver = approver_for_case_node(case, node, fallback="审批主管")
     rows = _get_store().rows("approval")
+    for old in rows:
+        if (
+            case_key(old) == case
+            and old.get("审批节点") == node
+            and old.get("pending")
+        ):
+            old["pending"] = False
+            old["待办状态"] = "已替代"
+            old["替代原因"] = f"风评已更新至 v{version}，旧待办不再有效"
+    score = risk.get("信用评分", "N/A")
     entry = {
         "id": _next_id("approval"),
         "status": "草稿",
         "pending": True,
         "abnormal": False,
+        "待办状态": "待领取",
+        "案件": case,
         "关联申请": linked_app,
-        "审批节点": "风控复核节点",
-        "审批人员": "审批主管",
-        "审批意见": f"基于风险评估#{risk_id}（信用评分:{score}）发起审批",
+        "审批节点": node,
+        "审批人员": approver,
+        "审批意见": f"基于风险评估#{risk_id}（信用评分:{score}，v{version}）发起审批",
         "审批时间": _today(),
         "审批结果": "待审批",
         "下一节点": "终审节点",
+        "风评ID": risk_id,
+        "风评版本": version,
         "备注说明": f"由风险评估#{risk_id}复核通过自动触发",
     }
     rows.append(entry)
